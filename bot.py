@@ -1,6 +1,7 @@
 """Telegram -> Google Sheets expense bot.
 
-One-liner:   <amount> <name> <type>     e.g.  250 pizza food
+One-liner:   <amount> <name>            e.g.  250 pizza      (type is worked out from your history)
+             <amount> <name> <type>     e.g.  250 pizza food (typing a type always wins)
 Buttons:     /add  (asks amount -> name -> tap a type)
 Sheet columns: Date | Name | Amount | Type
 """
@@ -24,7 +25,11 @@ from telegram.ext import (
     ConversationHandler, MessageHandler, filters,
 )
 
-from msgparser import AMOUNT_RE, ParseError, parse_message
+import re
+
+from categorizer import Categorizer, canon_types
+from insights import report as insights_report
+from msgparser import AMOUNT_RE, TYPE_ALIASES, ParseError, parse_message
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -42,11 +47,15 @@ CREDS_JSON = os.environ.get("GOOGLE_CREDENTIALS_JSON")    # or the JSON text its
 AWAKE_START = int(os.environ.get("AWAKE_START", "8"))     # self-ping window (hours, local time)
 AWAKE_END = int(os.environ.get("AWAKE_END", "23"))
 
-NOT_SPENDING = ("Income", "Transfer")                      # every other type counts as spending
-DEFAULT_TYPES = ["Food", "Groceries", "Travel", "Bills", "Shopping", "Other", "Income", "Transfer"]
+# Types that are NOT spending (money in, money moved, refundable deposits). Everything else counts as spending.
+NOT_SPENDING = tuple(x.strip() for x in os.environ.get("NOT_SPENDING", "Income,Transfer,Caution Money").split(",") if x.strip())
+DEFAULT_TYPES = ["Food", "Travel", "Drink", "Snack", "Grocery", "Medicine", "Bills", "Shopping", "Other", "Income", "Transfer"]
+AUTO_CONF = float(os.environ.get("AUTO_CONF", "0.70"))     # auto-save when the guess is at least this sure
 ASK_AMOUNT, ASK_NAME, ASK_TYPE = range(3)
 
 _ws = None
+_model = None                                              # the self-learning categorizer (see categorizer.py)
+_saved = {}                                                # sheet row -> (name, amount) of entries saved this session
 
 
 # ---------------------------------------------------------------- sheet helpers
@@ -90,16 +99,37 @@ def read_rows():
         if len(r) >= 4 and r[0] != "":
             try:
                 amt = r[2] if isinstance(r[2], (int, float)) else float(str(r[2]).replace("₹", "").replace(",", ""))
-                out.append((norm_date(r[0]), str(r[1]), float(amt), str(r[3])))
+                out.append((norm_date(r[0]), str(r[1]), float(amt), str(r[3]).strip()))
             except ValueError:
                 continue
-    return out
+    fixed = canon_types([r[3] for r in out])               # 'Foood' -> 'Food', 'food' -> 'Food'
+    return [(d, n, a, fixed.get(t, t)) for d, n, a, t in out]
 
 
 def write_row(name, amount, ttype):
+    """Append an entry. Returns (date, sheet row number or None)."""
     today = datetime.now(TZ).strftime("%Y-%m-%d")
-    sheet().append_row([today, name, amount, ttype], value_input_option="USER_ENTERED")
-    return today
+    res = sheet().append_row([today, name, amount, ttype], value_input_option="USER_ENTERED")
+    row = None
+    try:
+        m = re.search(r"!?[A-Z]+(\d+)", res["updates"]["updatedRange"])
+        row = int(m.group(1)) if m else None
+    except Exception:
+        pass
+    return today, row
+
+
+def get_model():
+    """Categorizer trained on the sheet. Built once, then kept up to date as you log entries."""
+    global _model
+    if _model is None:
+        _model = Categorizer().fit(read_rows())
+    return _model
+
+
+def drop_model():
+    global _model
+    _model = None
 
 
 def rupees(x: float) -> str:
@@ -107,7 +137,7 @@ def rupees(x: float) -> str:
 
 
 def is_spending(t: str) -> bool:
-    return t not in NOT_SPENDING
+    return t.strip().lower() not in {x.lower() for x in NOT_SPENDING}
 
 
 def authorised(update: Update) -> bool:
@@ -117,8 +147,7 @@ def authorised(update: Update) -> bool:
 def frequent_types(limit=8):
     """Types you use most (from the sheet), padded with sensible defaults."""
     try:
-        counts = Counter(t for _, _, _, t in read_rows() if t)
-        types = [t for t, _ in counts.most_common(limit)]
+        types = get_model().known_types[:limit]
     except Exception:
         log.exception("couldn't read types")
         types = []
@@ -132,12 +161,13 @@ def frequent_types(limit=8):
 HELP = (
     "💸 Expense bot\n\n"
     "Add an entry\n"
-    "• One line:  <amount> <name> <type>\n"
-    "    250 pizza food\n"
-    "    80 bus travel\n"
-    "    120 \"cafe coffee day\" food   (quotes for multi-word names)\n"
-    "    5000 salary income   or   +5000 salary\n"
-    "    180 blinkit          (no type → Other)\n"
+    "• Just amount + name:  250 pizza   → I pick the type from your history\n"
+    "    80 bus   |   15 tea   |   180 swiggy\n"
+    "    120 \"cafe coffee day\"   (quotes for multi-word names)\n"
+    "• Not sure? I show buttons with my best guesses (tap one, I learn it)\n"
+    "• Typing the type always wins:  250 pizza snack\n"
+    "• New type:  250 pizza #eating out\n"
+    "• Income:  5000 salary income   or   +5000 salary\n"
     "• /add – guided entry: amount → name → tap a type\n"
     "   (shortcut: /add 250  or  /add 250 pizza)\n\n"
     "View\n"
@@ -145,10 +175,12 @@ HELP = (
     "• /week – this week (Mon–today) by type\n"
     "• /month – this month: spent, income, by type, top names\n"
     "• /last 5 – your last 5 entries (default 5)\n"
-    "• /types – types you've used, with counts\n\n"
+    "• /types – types you've used, with counts\n"
+    "• /insights – last 30 days: one-offs vs everyday, habits, recurring bills\n"
+    "• /guess biryani – what type would I pick? (nothing is saved)\n\n"
     "Budget\n"
     "• /budget Food 3000 – set a monthly limit for a type\n"
-    "• /budget Total 20000 – set an overall monthly limit\n"
+    "• /budget 25000 – set your overall monthly budget (every entry then shows what's left)\n"
     "• /budget – status of all budgets with progress bars\n"
     "• /budget Food off – remove a budget\n"
     "• /left – what's left per budget and the per-day allowance\n"
@@ -157,8 +189,10 @@ HELP = (
     "• Warnings appear automatically after you log an entry that reaches 80% or goes over a budget.\n\n"
     "Fix\n"
     "• /undo – delete the last entry\n"
+    "• /fix Snack – change the type of the last entry\n"
+    "  (auto-categorized entries also have a ✏️ Change button)\n"
     "• /cancel – stop a guided /add\n\n"
-    "Types 'income' and 'transfer' (or i / t) aren't counted as spending."
+    "Income, Transfer and Caution Money aren't counted as spending (change with NOT_SPENDING)."
 )
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -171,35 +205,197 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------- one-line entry
 async def quick_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
-        amount, name, ttype = parse_message(update.message.text)
+        model = get_model()
+    except Exception:
+        log.exception("couldn't build the categorizer")
+        model = None
+    try:
+        amount, name, ttype = parse_message(update.message.text, resolve=model.resolve_type if model else None)
     except ParseError as e:
         await update.message.reply_text(f"⚠️ {e}\nTip: /add lets you enter it with buttons, /help lists everything.")
         return
-    await save_and_reply(update.message, amount, name, ttype)
+    if ttype:                                              # you typed the type -> always respected
+        await save_and_reply(update.message, amount, name, ttype)
+        return
+    if model is None:                                      # sheet unreachable for learning -> old behaviour
+        await save_and_reply(update.message, amount, name, "Other")
+        return
+    guess = model.predict(name, amount)
+    if guess and guess.confidence >= AUTO_CONF:            # confident -> no questions asked
+        await save_and_reply(update.message, amount, name, guess.type, auto=True, reason=guess.reason)
+    else:                                                  # unsure -> one tap
+        await ask_type(update.message, ctx, amount, name, guess)
 
 
-async def save_and_reply(message, amount, name, ttype):
+async def ask_type(message, ctx, amount, name, guess=None):
+    """Not sure about the type: show the best guesses first and let you tap."""
+    key = str(int(time.time() * 1000))[-9:]
+    pend = ctx.user_data.setdefault("pending", {})
+    if len(pend) > 20:
+        pend.clear()
+    pend[key] = (amount, name)
+    first = guess_types(name, amount)
+    hint = f"My best guess is {guess.type}, but I'm not sure." if guess else "I haven't seen this one before."
+    await message.reply_text(f"{rupees(amount)} – {name}\n{hint} Tap a type:",
+                             reply_markup=type_keyboard(prefix=f"pk:{key}:", first=first, cancel_data=f"pk:{key}:-"))
+
+
+def guess_types(name, amount):
     try:
-        d = write_row(name, amount, ttype)
+        return get_model().suggestions(name, amount, limit=3)
+    except Exception:
+        return []
+
+
+async def save_and_reply(message, amount, name, ttype, auto=False, reason=""):
+    try:
+        d, row = write_row(name, amount, ttype)
     except Exception:
         log.exception("sheet write failed")
         reset_sheet()
         await message.reply_text("❌ Couldn't write to the sheet. Try again in a moment.")
         return False
-    await message.reply_text(f"✅ {ttype}: {rupees(amount)} – {name} ({d})")
+    try:
+        get_model().learn(name, amount, ttype)             # learns from this entry immediately
+    except Exception:
+        drop_model()
+    markup = None
+    text = f"✅ {ttype}: {rupees(amount)} – {name} ({d})"
+    if auto:
+        text += f"\n🤖 Auto-categorized ({reason})"
+        if row:
+            _saved[row] = (name, amount)
+            if len(_saved) > 200:
+                _saved.pop(next(iter(_saved)))
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ Wrong? Change type", callback_data=f"ch:{row}")]])
+    await message.reply_text(text, reply_markup=markup)
     note = budget_alert(ttype, amount)
     if note:
         await message.reply_text(note)
     return True
 
 
+async def on_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Tap on the 'not sure' keyboard:  pk:<key>:<type>"""
+    q = update.callback_query
+    if q.from_user.id != ALLOWED_ID:
+        await q.answer()
+        return
+    await q.answer()
+    _, key, ttype = q.data.split(":", 2)
+    entry = ctx.user_data.get("pending", {}).pop(key, None)
+    if ttype == "-":
+        await q.edit_message_text("Skipped, nothing saved.")
+        return
+    if entry is None:
+        await q.edit_message_text("That entry expired. Please send it again.")
+        return
+    await q.edit_message_reply_markup(reply_markup=None)
+    await save_and_reply(q.message, entry[0], entry[1], ttype)
+
+
+async def on_change(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """'✏️ Change type' button under an auto-categorized entry:  ch:<row>"""
+    q = update.callback_query
+    if q.from_user.id != ALLOWED_ID:
+        await q.answer()
+        return
+    await q.answer()
+    row = int(q.data[3:])
+    name, amount = _saved.get(row, (None, None))
+    if name is None:
+        await q.edit_message_reply_markup(reply_markup=None)
+        await q.message.reply_text("I can't change that one from here any more. Use /fix <type> for the latest entry.")
+        return
+    await q.edit_message_reply_markup(
+        reply_markup=type_keyboard(prefix=f"fx:{row}:", first=guess_types(name, amount), cancel_data=f"fx:{row}:-"))
+
+
+async def on_fix(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Type chosen for a correction:  fx:<row>:<type>"""
+    q = update.callback_query
+    if q.from_user.id != ALLOWED_ID:
+        await q.answer()
+        return
+    await q.answer()
+    _, row, ttype = q.data.split(":", 2)
+    row = int(row)
+    if ttype == "-":
+        await q.edit_message_reply_markup(reply_markup=None)
+        return
+    name, amount = _saved.get(row, (None, None))
+    try:
+        vals = sheet().row_values(row)
+        same = name is not None and len(vals) >= 3 and vals[1] == name and abs(float(vals[2]) - amount) < 0.01
+    except Exception:
+        log.exception("fix lookup failed")
+        same = False
+    if not same:                                           # rows shift after /undo, so never edit blindly
+        await q.edit_message_reply_markup(reply_markup=None)
+        await q.message.reply_text("That row has changed, so I left it alone. Use /fix <type> for the latest entry.")
+        return
+    sheet().update_cell(row, 4, ttype)
+    drop_model()                                           # relearn without the wrong label
+    await q.edit_message_text(f"✅ {ttype}: {rupees(amount)} – {name}  (corrected)")
+
+
+async def fix(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/fix <type>  -> change the type of your most recent entry."""
+    if not ctx.args:
+        await update.message.reply_text("Use:  /fix Snack   (changes the type of your last entry)")
+        return
+    raw = " ".join(ctx.args).strip()
+    try:
+        known = get_model().resolve_type(raw)
+    except Exception:
+        known = None
+    ttype = TYPE_ALIASES.get(raw.lower()) or known or raw.title()
+    ws = sheet()
+    values = ws.get_all_values()
+    if len(values) <= 1:
+        await update.message.reply_text("Nothing to fix.")
+        return
+    last_row = values[-1] + [""] * 4
+    ws.update_cell(len(values), 4, ttype)
+    drop_model()
+    await update.message.reply_text(f"✏️ {last_row[1]} ({last_row[3] or 'no type'}) → {ttype}")
+
+
+async def guess(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/guess biryani   or   /guess 180 biryani   -> what would I file it under? (nothing is saved)"""
+    args = ctx.args or []
+    amount = 0.0
+    if args and AMOUNT_RE.match(args[0]):
+        amount = float(args[0].replace("₹", "").replace(",", "").replace("+", "").replace("-", ""))
+        args = args[1:]
+    if not args:
+        await update.message.reply_text("Use:  /guess biryani   or   /guess 180 biryani")
+        return
+    name = " ".join(args).title()
+    p = get_model().predict(name, amount)
+    if not p:
+        await update.message.reply_text(f"🤷 No idea about '{name}' yet. I'd ask you to tap a type.")
+        return
+    verdict = "would save it automatically" if p.confidence >= AUTO_CONF else "would ask you to confirm"
+    alts = f"\nOther candidates: {', '.join(p.alternatives)}" if p.alternatives else ""
+    await update.message.reply_text(f"🤖 {name} → {p.type}  ({p.confidence:.0%} sure, {p.reason})\nI {verdict}.{alts}")
+
+
+async def insights(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(insights_report(read_rows(), is_spending, today=_now().date()))
+
+
 # ---------------------------------------------------------------- guided /add
-def type_keyboard():
-    types = frequent_types()
-    rows = [types[i:i + 3] for i in range(0, len(types), 3)]
-    kb = [[InlineKeyboardButton(t, callback_data=f"t:{t}") for t in row] for row in rows]
-    kb.append([InlineKeyboardButton("✖ Cancel", callback_data="cancel")])
-    return InlineKeyboardMarkup(kb)
+def type_keyboard(prefix="t:", first=None, cancel_data="cancel"):
+    """Type buttons. `first` (best guesses) go at the front, marked with a star."""
+    first = [t for t in (first or []) if t]
+    types = first + [t for t in frequent_types() if t not in first]
+    types = types[:9]
+    buttons = [InlineKeyboardButton(("⭐ " if first and t == first[0] else "") + t, callback_data=f"{prefix}{t}")
+               for t in types]
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    rows.append([InlineKeyboardButton("✖ Cancel", callback_data=cancel_data)])
+    return InlineKeyboardMarkup(rows)
 
 
 async def add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -215,7 +411,7 @@ async def add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctx.user_data["name"] = args[1].title()
             await update.message.reply_text(
                 f"{rupees(ctx.user_data['amount'])} – {ctx.user_data['name']}\nPick a type (or type your own):",
-                reply_markup=type_keyboard())
+                reply_markup=type_keyboard(first=guess_types(ctx.user_data['name'], ctx.user_data['amount'])))
             return ASK_TYPE
         await update.message.reply_text(f"{rupees(ctx.user_data['amount'])}. What's it for? (a name, e.g. pizza)")
         return ASK_NAME
@@ -249,7 +445,7 @@ async def got_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data["name"] = update.message.text.strip().title()
     await update.message.reply_text(
         f"{rupees(ctx.user_data['amount'])} – {ctx.user_data['name']}\nPick a type (or type your own):",
-        reply_markup=type_keyboard())
+        reply_markup=type_keyboard(first=guess_types(ctx.user_data['name'], ctx.user_data['amount'])))
     return ASK_TYPE
 
 
@@ -306,18 +502,22 @@ async def today(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def summarise(rows, title):
     cats, names = defaultdict(float), defaultdict(float)
-    income = transfer = 0.0
+    income = transfer = excluded = 0.0
     for _, n, a, t in rows:
         if t == "Income":
             income += a
         elif t == "Transfer":
             transfer += a
+        elif not is_spending(t):
+            excluded += a                                   # e.g. refundable deposits
         else:
             cats[t] += a
             names[n] += a
     spent = sum(cats.values())
     msg = [title, f"Spent: {rupees(spent)}", f"Income: {rupees(income)}",
            f"Transfers: {rupees(transfer)}", f"Net (income − spent): {rupees(income - spent)}"]
+    if excluded:
+        msg.append(f"Not counted as spending: {rupees(excluded)}")
     if cats:
         msg.append("\nBy type:")
         msg += [f"• {c}: {rupees(a)}" for c, a in sorted(cats.items(), key=lambda x: -x[1])]
@@ -377,6 +577,8 @@ async def undo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     lastrow = values[-1] + [""] * 4
     ws.delete_rows(len(values))
+    _saved.pop(len(values), None)
+    drop_model()
     await update.message.reply_text(f"↩️ Removed: {lastrow[1]} – {lastrow[2]} ({lastrow[3]}, {norm_date(lastrow[0])})")
 
 
@@ -469,7 +671,7 @@ def spent_for(key, by_type, total):
 
 
 def budget_alert(ttype, amount):
-    """Warning text after saving an entry, or ''. Never raises."""
+    """After every spending entry: how much of the monthly budget is left (plus warnings). Never raises."""
     try:
         if not is_spending(ttype):
             return ""
@@ -477,19 +679,24 @@ def budget_alert(ttype, amount):
         if not budgets:
             return ""
         by_type, total = month_spend()
+        now = _now()
+        days_left = calendar.monthrange(now.year, now.month)[1] - now.day + 1     # including today
+        keys = [ttype.lower()] + (["total"] if ttype.lower() != "total" else [])
         notes = []
-        for key in (ttype.lower(), "total"):
+        for key in keys:
             if key not in budgets:
                 continue
             label, limit = budgets[key]
             if limit <= 0:
                 continue
             spent = spent_for(key, by_type, total)
-            pct, before = spent / limit, (spent - amount) / limit
-            if pct >= 1:
-                notes.append(f"🚨 Over {label} budget by {rupees(spent - limit)} ({rupees(spent)} of {rupees(limit)})")
-            elif pct >= 0.8 > before:
-                notes.append(f"⚠️ {pct:.0%} of {label} budget used – {rupees(limit - spent)} left")
+            left = limit - spent
+            if left < 0:
+                notes.append(f"🚨 {label} budget: over by {rupees(-left)} ({rupees(spent)} of {rupees(limit)})")
+            else:
+                icon = "⚠️" if spent / limit >= 0.8 else "💰"
+                per_day = f" – about {rupees(round(left / days_left))}/day for {days_left} days" if key == "total" else ""
+                notes.append(f"{icon} {label} budget: {rupees(left)} left of {rupees(limit)}{per_day}")
         return "\n".join(notes)
     except Exception:
         log.exception("budget alert failed")
@@ -516,8 +723,16 @@ async def budget(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         set_budget(btype, round(limit, 2))
         await update.message.reply_text(f"✅ {btype} budget set to {rupees(limit)} per month.")
         return
+    if len(args) == 1 and AMOUNT_RE.match(args[0]):      # /budget 25000  -> overall monthly budget
+        limit = float(args[0].replace("₹", "").replace(",", "").replace("+", "").replace("-", ""))
+        if limit <= 0:
+            await update.message.reply_text("Limit must be more than 0.")
+            return
+        set_budget("Total", round(limit, 2))
+        await update.message.reply_text(f"✅ Monthly budget set to {rupees(limit)}. Every spending entry now shows what's left.")
+        return
     if args:
-        await update.message.reply_text("Use:  /budget Food 3000   (or  /budget Food off,  or just /budget to see status)")
+        await update.message.reply_text("Use:  /budget 25000  (monthly total),  /budget Food 3000,  /budget Food off,  or just /budget")
         return
 
     budgets = read_budgets()                              # /budget  -> status
@@ -608,17 +823,21 @@ def build_app() -> Application:
         states={
             ASK_AMOUNT: [MessageHandler(me & filters.TEXT & ~filters.COMMAND, got_amount)],
             ASK_NAME: [MessageHandler(me & filters.TEXT & ~filters.COMMAND, got_name)],
-            ASK_TYPE: [CallbackQueryHandler(got_type_button),
+            ASK_TYPE: [CallbackQueryHandler(got_type_button, pattern=r"^(t:|cancel$)"),
                        MessageHandler(me & filters.TEXT & ~filters.COMMAND, got_type_text)],
         },
         fallbacks=[CommandHandler("cancel", cancel, filters=me)],
         per_message=False,
     )
     app.add_handler(conv)
+    app.add_handler(CallbackQueryHandler(on_pick, pattern=r"^pk:"))
+    app.add_handler(CallbackQueryHandler(on_change, pattern=r"^ch:"))
+    app.add_handler(CallbackQueryHandler(on_fix, pattern=r"^fx:"))
     for name, fn in (("today", today), ("week", week), ("month", month),
                     ("last", last), ("types", types), ("undo", undo),
                     ("budget", budget), ("left", left),
-                    ("forecast", forecast), ("compare", compare)):
+                    ("forecast", forecast), ("compare", compare),
+                    ("fix", fix), ("guess", guess), ("insights", insights)):
         app.add_handler(CommandHandler(name, fn, filters=me))
     app.add_handler(CommandHandler("cancel", cancel, filters=me))
     app.add_handler(MessageHandler(me & filters.TEXT & ~filters.COMMAND, quick_add))
