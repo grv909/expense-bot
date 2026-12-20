@@ -37,10 +37,14 @@ SEEDS = {
     "Medicine": "medicine medical apollo pharmacy tablet dawai doctor opd clinic hospital vaccine lab test",
     "Bills": "rent electricity wifi broadband recharge internet gas bill emi subscription netflix",
     "Shopping": "shirt tshirt jeans shoes earbud earphone charger cable headphone bag watch amazon flipkart myntra",
+    "Personal Care": "haircut hair trim beard shave shampoo conditioner scrub soap facewash razor salon parlour "
+                     "spa moisturizer sunscreen toothpaste deodorant perfume",
+    "Home": "sofa clean cleaning maid repair plumber electrician laundry ironing detergent broom mop "
+            "furniture decor bucket",
+    "Social": "party bday birthday outing treat meet gathering alumni alumini movie cinema",
 }
-CORE_TYPES = {"Food", "Drink", "Snack", "Grocery", "Travel", "Medicine", "Bills", "Shopping"}
-
-_SEED_INDEX = {w: t for t, words in SEEDS.items() for w in words.split()}
+CORE_TYPES = {"Food", "Drink", "Snack", "Grocery", "Travel", "Medicine", "Bills", "Shopping",
+              "Personal Care", "Home", "Social"}
 
 
 # ------------------------------------------------------------------ text helpers
@@ -50,6 +54,15 @@ def _stem(w: str) -> str:
     if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
         return w[:-1]
     return w
+
+
+_SEED_INDEX = {}
+
+
+def _build_seed_index():
+    for t, words in SEEDS.items():
+        for w in words.split():
+            _SEED_INDEX.setdefault(_stem(w), t)
 
 
 def tokens(name: str) -> list:
@@ -127,6 +140,15 @@ class Categorizer:
     def known_types(self):
         return [self.display[t] for t, _ in self.type_counts.most_common()]
 
+    def _seed_target(self, seed: str) -> str:
+        low = seed.lower()
+        if low in self.display:
+            return low
+        for t in self.display:                           # 'for home' already covers 'Home'
+            if low in t.split():
+                return t
+        return low
+
     def resolve_type(self, raw: str):
         """User-typed type text -> known type spelling, or None if it isn't a type we know."""
         low = raw.strip().lower()
@@ -155,7 +177,10 @@ class Categorizer:
         strong = {t: a for t, a in per_type.items() if t not in WEAK_TYPES}
         if not strong:                                   # only 'Other' ever recorded
             return "", 0.0, []
-        scores = {t: len(a) * (0.5 + 0.5 * self._amount_fit(amount, a)) for t, a in strong.items()}
+        if len(strong) == 1:                             # one candidate: amount can't change the answer
+            scores = {t: float(len(a)) for t, a in strong.items()}
+        else:                                            # several: let the usual amount for each decide
+            scores = {t: len(a) * (0.5 + 0.5 * self._amount_fit(amount, a)) for t, a in strong.items()}
         total = sum(scores.values())
         ranked = sorted(scores, key=scores.get, reverse=True)
         return ranked[0], scores[ranked[0]] / (total + 0.25), ranked
@@ -189,9 +214,10 @@ class Categorizer:
             if tok in self.display and tok not in WEAK_TYPES:      # name literally contains a type word
                 dist[tok] += 4                                      # ('Gauri-Transfer', 'Gauri-Medicine')
             seed = _SEED_INDEX.get(tok)
-            if seed and (seed.lower() in self.display or seed in CORE_TYPES):
-                dist[seed.lower()] += 2
-                self.display.setdefault(seed.lower(), seed)
+            target = self._seed_target(seed) if seed else None
+            if seed and (target in self.display or seed in CORE_TYPES):
+                dist[target] += 2
+                self.display.setdefault(target, seed)
             n = sum(dist.values())
             if not n:
                 continue
@@ -222,3 +248,6 @@ class Categorizer:
             if t.lower() not in WEAK_TYPES and t not in out:
                 out.append(t)
         return out[:limit]
+
+
+_build_seed_index()

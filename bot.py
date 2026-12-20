@@ -5,6 +5,7 @@ One-liner:   <amount> <name>            e.g.  250 pizza      (type is worked out
 Buttons:     /add  (asks amount -> name -> tap a type)
 Sheet columns: Date | Name | Amount | Type
 """
+import asyncio
 import json
 import logging
 import os
@@ -19,7 +20,7 @@ import gspread
 import calendar
 
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes,
     ConversationHandler, MessageHandler, filters,
@@ -27,7 +28,7 @@ from telegram.ext import (
 
 import re
 
-from categorizer import Categorizer, canon_types
+from categorizer import Categorizer, canon_types, name_key
 from insights import report as insights_report
 from msgparser import AMOUNT_RE, TYPE_ALIASES, ParseError, parse_message
 
@@ -177,7 +178,15 @@ HELP = (
     "• /last 5 – your last 5 entries (default 5)\n"
     "• /types – types you've used, with counts\n"
     "• /insights – last 30 days: one-offs vs everyday, habits, recurring bills\n"
-    "• /guess biryani – what type would I pick? (nothing is saved)\n\n"
+    "• /guess biryani – what type would I pick? (nothing is saved)\n"
+    "• /clean – sort everything under 'Other' into real types\n"
+    "• /tidy – fix typo'd types in the sheet (Foood → Food)\n"
+    "• /rename Expense Bills – rename a type everywhere\n\n"
+    "Medicine reminder\n"
+    "• /remind on – every 15 min, 9:00 AM to 1:00 PM, daily, until you turn it off\n"
+    "• /remind on Vitamin D – same, with a custom name\n"
+    "• /taken (or tap ✅ on a reminder) – stop for today\n"
+    "• /remind off – stop completely   |   /remind status\n\n"
     "Budget\n"
     "• /budget Food 3000 – set a monthly limit for a type\n"
     "• /budget 25000 – set your overall monthly budget (every entry then shows what's left)\n"
@@ -235,14 +244,17 @@ async def ask_type(message, ctx, amount, name, guess=None):
         pend.clear()
     pend[key] = (amount, name)
     first = guess_types(name, amount)
-    hint = f"My best guess is {guess.type}, but I'm not sure." if guess else "I haven't seen this one before."
+    real = guess and guess.type.lower() != "other"
+    hint = f"My best guess is {guess.type}, but I'm not sure." if real else "I haven't seen this one before."
     await message.reply_text(f"{rupees(amount)} – {name}\n{hint} Tap a type:",
                              reply_markup=type_keyboard(prefix=f"pk:{key}:", first=first, cancel_data=f"pk:{key}:-"))
 
 
 def guess_types(name, amount):
+    """The bot's real guesses for this entry (best first). Empty when it has no idea, so no misleading ⭐."""
     try:
-        return get_model().suggestions(name, amount, limit=3)
+        p = get_model().predict(name, amount)
+        return [t for t in ([p.type] + p.alternatives) if t and t.lower() != "other"] if p else []
     except Exception:
         return []
 
@@ -385,16 +397,145 @@ async def insights(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(insights_report(read_rows(), is_spending, today=_now().date()))
 
 
+# ---------------------------------------------------------------- sheet clean-up tools
+def apply_type_changes(decide):
+    """decide(sheet_row) -> new type or None. Rewrites column D for the changed rows in ONE batch call."""
+    ws = sheet()
+    values = ws.get_all_values()
+    data = []
+    for i, row in enumerate(values[1:], start=2):
+        if len(row) >= 4:
+            new = decide(row)
+            if new and new != row[3]:
+                data.append({"range": f"D{i}", "values": [[new]]})
+    if data:
+        ws.batch_update(data, value_input_option="USER_ENTERED")
+    drop_model()                                           # relearn from the corrected sheet
+    _saved.clear()
+    return len(data)
+
+
+def other_groups():
+    """Everything still typed 'Other', grouped by name, biggest money first."""
+    groups = {}
+    for row in sheet().get_all_values()[1:]:
+        if len(row) >= 4 and row[3].strip().lower() == "other" and row[1].strip():
+            try:
+                amt = float(str(row[2]).replace("₹", "").replace(",", ""))
+            except ValueError:
+                continue
+            g = groups.setdefault(name_key(row[1]), {"name": row[1], "n": 0, "total": 0.0, "amts": []})
+            g["n"] += 1
+            g["total"] += amt
+            g["amts"].append(amt)
+    return sorted(groups.items(), key=lambda kv: -kv[1]["total"])
+
+
+async def clean(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/clean -> walk through everything filed under 'Other', one name at a time (biggest first)."""
+    groups = other_groups()
+    if not groups:
+        await update.message.reply_text("🎉 Nothing is filed under 'Other'. Everything has a real type.")
+        return
+    ctx.user_data["clean"] = groups
+    total = sum(g["total"] for _, g in groups)
+    await update.message.reply_text(
+        f"🧹 {sum(g['n'] for _, g in groups)} entries ({rupees(total)}) are under 'Other', "
+        f"across {len(groups)} names. Tap a type for each; it applies to ALL entries with that name.")
+    await clean_next(update.message, ctx)
+
+
+async def clean_next(message, ctx):
+    groups = ctx.user_data.get("clean") or []
+    if not groups:
+        await message.reply_text("✅ All done. I'll file these automatically from now on.")
+        return
+    key, g = groups[0]
+    amts = sorted(g["amts"])
+    ctx.user_data["clean_id"] = ctx.user_data.get("clean_id", 0) + 1
+    cid = ctx.user_data["clean_id"]
+    guess_ = [t for t in guess_types(g["name"], amts[len(amts) // 2]) if t.lower() != "other"]
+    hint = f"Suggested: {guess_[0]}" if guess_ else "No suggestion"
+    await message.reply_text(
+        f"{g['name']}  ·  {g['n']}× = {rupees(g['total'])}   ({len(groups)} left)\n{hint}",
+        reply_markup=type_keyboard(prefix=f"cl:{cid}:", first=guess_, cancel_data=f"cl:{cid}:!", skip_data=f"cl:{cid}:-"))
+
+
+async def on_clean(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """cl:<id>:<type>   ('-' = skip this name, '!' = stop)"""
+    q = update.callback_query
+    if q.from_user.id != ALLOWED_ID:
+        await q.answer()
+        return
+    await q.answer()
+    _, cid, ttype = q.data.split(":", 2)
+    groups = ctx.user_data.get("clean") or []
+    if not groups or str(ctx.user_data.get("clean_id")) != cid:
+        await q.edit_message_text("That review step expired. Send /clean to start again.")
+        return
+    key, g = groups[0]
+    if ttype == "!":
+        ctx.user_data.pop("clean", None)
+        await q.edit_message_text(f"Stopped. {len(groups)} names are still under 'Other'. /clean continues any time.")
+        return
+    if ttype == "-":
+        groups.pop(0)
+        await q.edit_message_text(f"⏭ Skipped {g['name']}")
+    else:
+        n = apply_type_changes(lambda r: ttype if r[3].strip().lower() == "other" and name_key(r[1]) == key else None)
+        groups.pop(0)
+        await q.edit_message_text(f"✅ {g['name']} → {ttype}  ({n} entries)")
+    await clean_next(q.message, ctx)
+
+
+async def tidy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/tidy -> fix spelling variants of types in the sheet itself (Foood -> Food, food -> Food)."""
+    values = sheet().get_all_values()[1:]
+    raw = [r[3].strip() for r in values if len(r) >= 4 and r[3].strip()]
+    mapping = {t: m for t, m in canon_types(raw).items() if m != t}
+    if not mapping:
+        await update.message.reply_text("✨ Types are already tidy. Nothing to fix.")
+        return
+    counts = Counter(raw)
+    apply_type_changes(lambda r: mapping.get(r[3].strip()))
+    await update.message.reply_text("🧽 Fixed:\n" + "\n".join(f"• {t} → {m}  ({counts[t]})" for t, m in mapping.items()))
+
+
+async def rename(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/rename Expense Bills   (quotes for two words:  /rename "Caution Money" Deposit)"""
+    import shlex
+    try:
+        parts = shlex.split(" ".join(ctx.args or []))
+    except ValueError:
+        parts = []
+    if len(parts) != 2:
+        await update.message.reply_text('Use:  /rename Expense Bills\n(quotes for two words:  /rename "Caution Money" Deposit)')
+        return
+    old, new = parts[0].strip(), parts[1].strip()
+    new = new.title() if new.islower() else new
+    n = apply_type_changes(lambda r: new if r[3].strip().lower() == old.lower() else None)
+    if not n:
+        await update.message.reply_text(f"No entries with type '{old}'. (/types shows what you have.)")
+        return
+    await update.message.reply_text(
+        f"✅ {n} entries: {old} → {new}\n"
+        f"Note: budgets are matched by type name, so if '{old}' had a budget, set it again: /budget {new} <amount>")
+
+
 # ---------------------------------------------------------------- guided /add
-def type_keyboard(prefix="t:", first=None, cancel_data="cancel"):
-    """Type buttons. `first` (best guesses) go at the front, marked with a star."""
-    first = [t for t in (first or []) if t]
-    types = first + [t for t in frequent_types() if t not in first]
+def type_keyboard(prefix="t:", first=None, cancel_data="cancel", skip_data=None):
+    """Type buttons. `first` (best guesses) go at the front, marked with a star. 'Other' is never offered:
+    the point is to give every entry a real type (you can still type 'other' yourself if you must)."""
+    first = [t for t in (first or []) if t and t.lower() != "other"]
+    types = first + [t for t in frequent_types(limit=12) if t not in first and t.lower() != "other"]
     types = types[:9]
     buttons = [InlineKeyboardButton(("⭐ " if first and t == first[0] else "") + t, callback_data=f"{prefix}{t}")
                for t in types]
     rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
-    rows.append([InlineKeyboardButton("✖ Cancel", callback_data=cancel_data)])
+    last_row = [InlineKeyboardButton("✖ Cancel", callback_data=cancel_data)]
+    if skip_data:
+        last_row.insert(0, InlineKeyboardButton("⏭ Skip", callback_data=skip_data))
+    rows.append(last_row)
     return InlineKeyboardMarkup(rows)
 
 
@@ -812,8 +953,192 @@ async def compare(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------------------------------------------------------- wiring
+# ---------------------------------------------------------------- medicine reminder
+# Every REMIND_EVERY minutes between REMIND_START and REMIND_END (default 09:00 - 13:00, every 15 min),
+# every day, until you turn it off. Tapping ✅ Taken silences the rest of TODAY; /remind off stops it for good.
+REMIND_START = int(os.environ.get("REMIND_START_HOUR", "9")) * 60
+REMIND_END = int(os.environ.get("REMIND_END_HOUR", "13")) * 60            # inclusive: last reminder at 13:00
+REMIND_EVERY = int(os.environ.get("REMIND_EVERY_MIN", "15"))
+SETTINGS_TAB = "Settings"
+REM_DEFAULT_TEXT = "💊 Time to take your medicine"
+_rem = None                                                # cached state, mirrored in the 'Settings' sheet tab
+
+
+def _settings_ws():
+    ss = sheet().spreadsheet
+    try:
+        return ss.worksheet(SETTINGS_TAB)
+    except gspread.WorksheetNotFound:
+        ws = ss.add_worksheet(SETTINGS_TAB, rows=50, cols=2)
+        ws.append_row(["Key", "Value"])
+        return ws
+
+
+def rem_state():
+    """{'on': bool, 'text': str, 'done': 'YYYY-MM-DD' or ''} (loaded once, then kept in memory)."""
+    global _rem
+    if _rem is None:
+        _rem = {"on": False, "text": REM_DEFAULT_TEXT, "done": ""}
+        try:
+            kv = {r[0]: r[1] for r in _settings_ws().get_all_values()[1:] if len(r) >= 2}
+            _rem = {"on": kv.get("reminder_on") == "1", "text": kv.get("reminder_text") or REM_DEFAULT_TEXT,
+                    "done": kv.get("reminder_done", "")}
+        except Exception:
+            log.exception("couldn't load reminder settings (starting with reminders off)")
+    return _rem
+
+
+def rem_save(**changes):
+    """Update the state in memory and write it through to the sheet (so a restart doesn't forget it)."""
+    st = rem_state()
+    st.update(changes)
+    names = {"on": "reminder_on", "text": "reminder_text", "done": "reminder_done"}
+    try:
+        ws = _settings_ws()
+        keys = ws.col_values(1)
+        for k, v in changes.items():
+            val = ("1" if v else "0") if k == "on" else v
+            if names[k] in keys:
+                ws.update_cell(keys.index(names[k]) + 1, 2, val)
+            else:
+                ws.append_row([names[k], val])
+                keys.append(names[k])
+    except Exception:
+        log.exception("couldn't save reminder settings (kept in memory only)")
+
+
+def rem_due(now):
+    """Is a reminder due at this moment? (on, inside the window, on a 15-min mark, not already taken today)"""
+    st = rem_state()
+    m = now.hour * 60 + now.minute
+    return (st["on"] and st["done"] != now.strftime("%Y-%m-%d")
+            and REMIND_START <= m <= REMIND_END and m % REMIND_EVERY == 0)
+
+
+def _fmt_time(m):
+    return datetime(2000, 1, 1, m // 60, m % 60).strftime("%-I:%M %p")
+
+
+async def reminder_tick(bot, now):
+    if not rem_due(now):
+        return False
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Taken (stop for today)", callback_data="rm:done"),
+                                InlineKeyboardButton("🔕 Turn off", callback_data="rm:off")]])
+    await bot.send_message(chat_id=ALLOWED_ID, text=f"{rem_state()['text']}\n🕘 {now.strftime('%-I:%M %p')}", reply_markup=kb)
+    return True
+
+
+async def reminder_loop(app):
+    """Wakes up on every 15-minute mark (09:00, 09:15, ...) and sends the reminder if one is due. Never dies."""
+    await asyncio.to_thread(rem_state)
+    while True:
+        try:
+            now = _now()
+            nxt = ((now.hour * 60 + now.minute) // REMIND_EVERY + 1) * REMIND_EVERY
+            target = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(minutes=nxt)
+            await asyncio.sleep(max(1.0, (target - now).total_seconds()))
+            await reminder_tick(app.bot, _now())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("reminder loop error (continuing)")
+            await asyncio.sleep(30)
+
+
+def _next_reminder_text(now):
+    m = now.hour * 60 + now.minute
+    st = rem_state()
+    today_ok = st["done"] != now.strftime("%Y-%m-%d")
+    nxt = ((m // REMIND_EVERY) + 1) * REMIND_EVERY
+    if today_ok and m < REMIND_START:
+        return f"today at {_fmt_time(REMIND_START)}"
+    if today_ok and nxt <= REMIND_END:
+        return f"today at {_fmt_time(nxt)}"
+    return f"tomorrow at {_fmt_time(REMIND_START)}"
+
+
+async def remind(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/remind on [medicine name]  |  /remind off  |  /remind status"""
+    args = ctx.args or []
+    sub_cmd = args[0].lower() if args else "status"
+    now = _now()
+    window = f"{_fmt_time(REMIND_START)} to {_fmt_time(REMIND_END)}, every {REMIND_EVERY} min"
+    if sub_cmd == "on":
+        text = f"💊 Time to take: {' '.join(args[1:]).strip()}" if len(args) > 1 else rem_state()["text"]
+        rem_save(on=True, text=text, done="")
+        await update.message.reply_text(
+            f"🔔 Reminder ON ({window}, daily).\nNext: {_next_reminder_text(now)}.\n"
+            "Tap ✅ Taken on a reminder to stop for the day, or /remind off to stop completely.")
+    elif sub_cmd == "off":
+        rem_save(on=False)
+        await update.message.reply_text("🔕 Reminder OFF. Send /remind on to start again.")
+    elif sub_cmd in ("status", ""):
+        st = rem_state()
+        if not st["on"]:
+            await update.message.reply_text("🔕 Reminder is OFF.\nTurn on:  /remind on   (or  /remind on Vitamin D)")
+        else:
+            taken = "  ✅ Taken today, so no more reminders until tomorrow." if st["done"] == now.strftime("%Y-%m-%d") else ""
+            await update.message.reply_text(f"🔔 Reminder ON: {st['text']}\n{window}, daily.\nNext: {_next_reminder_text(now)}.{taken}")
+    else:
+        await update.message.reply_text("Use:  /remind on [name]   |   /remind off   |   /remind status")
+
+
+async def taken(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/taken -> medicine taken, no more reminders today."""
+    rem_save(done=_now().strftime("%Y-%m-%d"))
+    await update.message.reply_text("✅ Nice. No more reminders today. They start again tomorrow at "
+                                    f"{_fmt_time(REMIND_START)}.")
+
+
+async def on_reminder_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id != ALLOWED_ID:
+        await q.answer()
+        return
+    await q.answer()
+    if q.data == "rm:done":
+        rem_save(done=_now().strftime("%Y-%m-%d"))
+        await q.edit_message_text(f"✅ Taken. No more reminders today (back tomorrow at {_fmt_time(REMIND_START)}).")
+    else:
+        rem_save(on=False)
+        await q.edit_message_text("🔕 Reminder turned off. Send /remind on to start again.")
+
+
+COMMANDS = [
+    ("add", "Add an entry with buttons (or just type: 250 pizza)"),
+    ("today", "Today's entries and total"),
+    ("week", "This week by type"),
+    ("month", "This month: spent, income, breakdown, top spends"),
+    ("last", "Last N entries, e.g. /last 10"),
+    ("undo", "Delete the last entry"),
+    ("fix", "Change the type of the last entry, e.g. /fix Snack"),
+    ("budget", "Set or view budgets, e.g. /budget 25000"),
+    ("left", "How much is left in each budget"),
+    ("forecast", "Projected month-end spending"),
+    ("compare", "This month vs last month"),
+    ("insights", "30-day analysis: habits, one-offs, recurring bills"),
+    ("guess", "What type would I pick? e.g. /guess biryani"),
+    ("clean", "Sort everything under 'Other' into real types"),
+    ("tidy", "Fix typo'd types in the sheet"),
+    ("rename", "Rename a type, e.g. /rename Expense Bills"),
+    ("remind", "Medicine reminder: /remind on, /remind off, /remind status"),
+    ("taken", "Medicine taken: stop today's reminders"),
+    ("types", "Types you use, with counts"),
+    ("help", "Show all commands"),
+]
+
+
+async def _post_init(app: Application):
+    """Registers the '/' command menu in Telegram automatically (same as doing it in BotFather)."""
+    try:
+        await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
+    except Exception:
+        log.exception("couldn't set the command menu (not fatal)")
+    app.bot_data["reminder_task"] = asyncio.create_task(reminder_loop(app))      # keep a reference
+
+
 def build_app() -> Application:
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).post_init(_post_init).build()
     me = filters.User(user_id=ALLOWED_ID)
 
     app.add_handler(CommandHandler(["start", "help"], start))      # replies to everyone (shows their id)
@@ -833,11 +1158,15 @@ def build_app() -> Application:
     app.add_handler(CallbackQueryHandler(on_pick, pattern=r"^pk:"))
     app.add_handler(CallbackQueryHandler(on_change, pattern=r"^ch:"))
     app.add_handler(CallbackQueryHandler(on_fix, pattern=r"^fx:"))
+    app.add_handler(CallbackQueryHandler(on_clean, pattern=r"^cl:"))
+    app.add_handler(CallbackQueryHandler(on_reminder_button, pattern=r"^rm:"))
     for name, fn in (("today", today), ("week", week), ("month", month),
                     ("last", last), ("types", types), ("undo", undo),
                     ("budget", budget), ("left", left),
                     ("forecast", forecast), ("compare", compare),
-                    ("fix", fix), ("guess", guess), ("insights", insights)):
+                    ("fix", fix), ("guess", guess), ("insights", insights),
+                    ("clean", clean), ("tidy", tidy), ("rename", rename),
+                    ("remind", remind), ("taken", taken)):
         app.add_handler(CommandHandler(name, fn, filters=me))
     app.add_handler(CommandHandler("cancel", cancel, filters=me))
     app.add_handler(MessageHandler(me & filters.TEXT & ~filters.COMMAND, quick_add))

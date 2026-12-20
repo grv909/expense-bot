@@ -88,6 +88,10 @@ def report(rows, is_spending, today=None, days=30):
         for c, a in sorted(cats.items(), key=lambda x: -x[1])[:5]:
             L.append(f"• {c}: {_inr(a)} ({a / ev_total:.0%})")
 
+    other = sum(a for c, a in cats.items() if c.strip().lower() == "other")
+    if ev_total and other / ev_total >= 0.10:
+        L.append(f"❓ {_inr(other)} ({other / ev_total:.0%}) is still uncategorised ('Other'). Run /clean to sort it out.")
+
     small = [r for r in ev if r[2] < 100]
     if len(small) >= 10:
         s = sum(r[2] for r in small)
